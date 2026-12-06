@@ -339,6 +339,44 @@ func TestComposeAppEnvMatchesTheContract(t *testing.T) {
 	}
 }
 
+// STORAGE_DIR must point at the video-storage mount. If it drifts or the line is dropped,
+// api and worker read and write different filesystems (Load defaults to ./tmp/ without
+// erroring) and every transcode fails on a file that is not there.
+func TestComposeStorageDirMatchesTheVideoStorageMount(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "docker-compose.yml"))
+	if err != nil {
+		t.Fatalf("cannot read docker-compose.yml: %v", err)
+	}
+
+	envKey := regexp.MustCompile(`^  STORAGE_DIR:\s*(\S+)\s*(?:#.*)?$`)
+	mount := regexp.MustCompile(`^\s*-\s*video-storage:(/\S+)\s*$`)
+
+	storageDir := ""
+	var mounts []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		if match := envKey.FindStringSubmatch(line); match != nil {
+			storageDir = match[1]
+		}
+		if match := mount.FindStringSubmatch(line); match != nil {
+			mounts = append(mounts, match[1])
+		}
+	}
+
+	if storageDir == "" {
+		t.Fatal("STORAGE_DIR is not set in x-app-env: both containers resolve ./tmp in their own " +
+			"layer and the video-storage volume is never used")
+	}
+	if len(mounts) < 2 {
+		t.Fatalf("found %d video-storage mounts, expected one on api and one on worker", len(mounts))
+	}
+	for _, target := range mounts {
+		if target != storageDir {
+			t.Errorf("STORAGE_DIR is %s but video-storage is mounted at %s: the two containers "+
+				"would not share a filesystem", storageDir, target)
+		}
+	}
+}
+
 func TestContractHasNoDuplicateNames(t *testing.T) {
 	seen := map[string]bool{}
 	var dupes []string

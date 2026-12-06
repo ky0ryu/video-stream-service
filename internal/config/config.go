@@ -33,9 +33,8 @@ type Config struct {
 	RedisDB       int
 }
 
-// Load reads configuration from the process environment, falling back to a
-// local .env file for development. It fails when a required setting is missing
-// rather than starting up half configured.
+// Load reads configuration from the process environment, falling back to a local .env file for development.
+// It fails when a required setting is missing rather than starting up half configured.
 func Load() (*Config, error) {
 	err := godotenv.Load()
 
