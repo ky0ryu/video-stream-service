@@ -3,12 +3,16 @@ package handler
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/ky0ryu/video-upload-service/internal/domain"
 	apiResponse "github.com/ky0ryu/video-upload-service/internal/response"
 	"github.com/ky0ryu/video-upload-service/internal/service"
 )
+
+// VideosRoute prefixes every video URL. Routes are registered from it and response bodies are built from it, so the two cannot drift.
+const VideosRoute = "/videos"
 
 type VideoHandler struct {
 	service *service.VideoService
@@ -19,7 +23,13 @@ type uploadResponse struct {
 	State string `json:"state"`
 }
 
-const videosRoute = "/videos"
+type videoResponse struct {
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	Description string `json:"description,omitempty"`
+	State       string `json:"state"`
+	Playlist    string `json:"playlist,omitempty"`
+}
 
 func NewVideoHandler(s *service.VideoService) *VideoHandler {
 	return &VideoHandler{service: s}
@@ -64,9 +74,62 @@ func (v *VideoHandler) Upload(ctx *gin.Context) {
 		return
 	}
 
-	ctx.Header("Location", videosRoute+"/"+id)
+	ctx.Header("Location", VideosRoute+"/"+id)
 	ctx.JSON(http.StatusCreated, uploadResponse{
 		ID:    id,
 		State: st,
 	})
+}
+
+// Get returns a video's metadata and transcode state, at the URL Upload advertises.
+func (v *VideoHandler) Get(ctx *gin.Context) {
+	video, err := v.service.GetVideo(ctx.Request.Context(), ctx.Param("id"))
+	if err != nil {
+		ctx.Error(err)
+		return
+	}
+
+	// Do not cache the response since the video state is expected to be updated
+	ctx.Header("Cache-Control", "no-store")
+
+	resp := videoResponse{
+		ID:          video.ID,
+		Title:       video.Title,
+		Description: video.Description,
+		State:       string(video.State),
+	}
+	// Only advertise playback once the playlist exists
+	if video.State == domain.VideoReady {
+		resp.Playlist = playlistURL(video.ID)
+	}
+	ctx.JSON(http.StatusOK, resp)
+}
+
+// Media serves a video's HLS playlist and segments. They share a path prefix because a playlist refers to its segments by relative URI.
+func (v *VideoHandler) Media(ctx *gin.Context) {
+	path, err := v.service.MediaPath(ctx.Param("id"), ctx.Param("name"))
+	if err != nil {
+		ctx.Error(apiResponse.BadRequest(err))
+		return
+	}
+
+	// Segments never change once written; the playlist is rewritten by a re-transcode.
+	// public is correct only while playback stays unauthenticated.
+	if strings.HasSuffix(path, ".ts") {
+		ctx.Header("Cache-Control", "public, max-age=31536000, immutable")
+	} else {
+		ctx.Header("Cache-Control", "public, max-age=3600")
+	}
+
+	http.ServeFile(ctx.Writer, ctx.Request, path)
+}
+
+// filesURL builds the address of one playback file.
+func filesURL(id, name string) string {
+	return VideosRoute + "/" + id + "/files/" + name
+}
+
+// playlistURL returns a video's playlist address, mirroring the <id>.m3u8 name the transcoder derives from the source file and the id prefix MediaPath serves.
+func playlistURL(id string) string {
+	return filesURL(id, id+".m3u8")
 }

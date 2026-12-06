@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
+	"path"
 	"testing"
 
 	"github.com/ky0ryu/video-upload-service/internal/domain"
+	apierror "github.com/ky0ryu/video-upload-service/internal/response"
 )
 
 // Storage mock
@@ -32,6 +35,7 @@ func (m *mockStorage) GetFullFilePath(folderName string, fileName string) string
 // Repository mock
 type mockRepository struct {
 	createErr error
+	getErr    error
 	video     *domain.Video
 }
 
@@ -45,6 +49,16 @@ func (m *mockRepository) UpdateVideoState(ctx context.Context, id string, state 
 		m.video.State = state
 	}
 	return nil
+}
+
+func (m *mockRepository) GetVideo(ctx context.Context, id string) (*domain.Video, error) {
+	if m.getErr != nil {
+		return nil, m.getErr
+	}
+	if m.video == nil || m.video.ID != id {
+		return nil, domain.ErrVideoNotFound
+	}
+	return m.video, nil
 }
 
 // Validator mock
@@ -85,4 +99,61 @@ func TestVideoService_UploadVideo_RollbackCompensation(t *testing.T) {
 			t.Error("expected mockStorage.Delete to be triggered on DB failure, but it was not")
 		}
 	})
+}
+
+func TestVideoService_GetVideo(t *testing.T) {
+	const id = "2b1e0a24-6c1f-4a72-9d3e-5f8a0c4b7d11"
+
+	svc := NewVideoService(&mockStorage{},
+		&mockRepository{video: &domain.Video{ID: id, Title: "t", State: domain.VideoReady}},
+		&mockValidator{}, nil, 10)
+
+	video, err := svc.GetVideo(context.Background(), id)
+	if err != nil || video == nil || video.ID != id {
+		t.Fatalf("GetVideo(%s) = (%v, %v), want the stored video", id, video, err)
+	}
+
+	_, err = svc.GetVideo(context.Background(), "00000000-0000-0000-0000-000000000000")
+	var apiErr *apierror.APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown id: err = %v, want a 404 APIError", err)
+	}
+
+	_, err = svc.GetVideo(context.Background(), "not-a-uuid")
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
+		t.Fatalf("malformed id: err = %v, want a 400 APIError", err)
+	}
+}
+
+func TestVideoService_MediaPath(t *testing.T) {
+	const id = "2b1e0a24-6c1f-4a72-9d3e-5f8a0c4b7d11"
+	svc := NewVideoService(&mockStorage{}, &mockRepository{}, &mockValidator{}, nil, 10)
+
+	ok := []string{id + ".m3u8", "/" + id + ".m3u8", id + "0.ts", id + "12.ts"}
+	for _, name := range ok {
+		p, err := svc.MediaPath(id, name)
+		if err != nil {
+			t.Errorf("MediaPath(%q): unexpected error %v", name, err)
+			continue
+		}
+		if p != "/tmp/"+id+"/"+path.Base(name) {
+			t.Errorf("MediaPath(%q) = %q, want the artifact inside the video folder", name, p)
+		}
+	}
+
+	rejected := []string{
+		id + ".mp4",             // the original upload, same folder
+		id + ".txt",             // anything else in that folder
+		"other.m3u8",            // someone else's playlist
+		id + "../../../private", // traversal, whatever the extension
+	}
+	for _, name := range rejected {
+		if p, err := svc.MediaPath(id, name); err == nil {
+			t.Errorf("MediaPath(%q) = %q, want it rejected", name, p)
+		}
+	}
+
+	if _, err := svc.MediaPath("not-a-uuid", id+".m3u8"); err == nil {
+		t.Error("MediaPath with a malformed id: want rejection")
+	}
 }

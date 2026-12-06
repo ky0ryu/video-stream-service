@@ -1,0 +1,351 @@
+package api
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+	"github.com/ky0ryu/video-upload-service/internal/domain"
+	"github.com/ky0ryu/video-upload-service/internal/handler"
+	"github.com/ky0ryu/video-upload-service/internal/service"
+	"github.com/ky0ryu/video-upload-service/internal/storage"
+)
+
+const (
+	testID     = "2b1e0a24-6c1f-4a72-9d3e-5f8a0c4b7d11" // transcoded, ready
+	testID2    = "9f8e7d6c-5b4a-3210-fedc-ba9876543210" // never uploaded
+	testIDBusy = "5c4b3a21-0d9e-4f88-9a77-1b6c2e5d0f44" // uploaded, still transcoding
+	storedExt  = ".mp4"
+)
+
+// inMemoryRepo is a domain.VideoRepository fake: enough to serve reads without a
+// database, so the route table and the delivery path are what is under test.
+type inMemoryRepo struct {
+	videos map[string]*domain.Video
+}
+
+func (r *inMemoryRepo) CreateVideo(ctx context.Context, v *domain.Video) error {
+	r.videos[v.ID] = v
+	return nil
+}
+
+func (r *inMemoryRepo) UpdateVideoState(ctx context.Context, id string, state domain.VideoState) error {
+	if v, ok := r.videos[id]; ok {
+		v.State = state
+	}
+	return nil
+}
+
+func (r *inMemoryRepo) GetVideo(ctx context.Context, id string) (*domain.Video, error) {
+	v, ok := r.videos[id]
+	if !ok {
+		return nil, domain.ErrVideoNotFound
+	}
+	return v, nil
+}
+
+type passValidator struct{}
+
+func (passValidator) Validate(vf *domain.VideoFile) error { return nil }
+func (passValidator) CheckFileSize(size int64) error      { return nil }
+
+func filesURL(id, name string) string {
+	return handler.VideosRoute + "/" + id + "/files/" + name
+}
+
+// newTestServer boots the real router over a real LocalStorage rooted in a temp dir.
+// NewServer is where an incompatible route registration would panic, so simply
+// building it is part of every assertion here.
+func newTestServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+
+	base := t.TempDir()
+	repo := &inMemoryRepo{videos: map[string]*domain.Video{
+		testID: {
+			ID:               testID,
+			Title:            "delivery test",
+			Description:      "describing it",
+			State:            domain.VideoReady,
+			OriginalFilename: "clip.mp4",
+			StoredFilename:   testID + storedExt,
+		},
+		testIDBusy: {
+			ID:               testIDBusy,
+			Title:            "still cooking",
+			State:            domain.VideoTranscoding,
+			OriginalFilename: "clip.mp4",
+			StoredFilename:   testIDBusy + storedExt,
+		},
+	}}
+
+	hdlr := handler.NewVideoHandler(
+		service.NewVideoService(storage.NewLocalStorage(base), repo, passValidator{}, nil, 10),
+	)
+
+	srv := httptest.NewServer(NewServer(hdlr, "0", 10).engine)
+	t.Cleanup(srv.Close)
+
+	// transcode output plus the original upload, in the same folder, exactly as the
+	// worker leaves them: only the playlist and segments may be reachable.
+	dir := filepath.Join(base, testID)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	files := map[string]string{
+		testID + storedExt: "ORIGINAL BYTES",
+		testID + ".m3u8":   "#EXTM3U\n#EXT-X-VERSION:3\n" + testID + "0.ts\n" + testID + "1.ts\n",
+		testID + "0.ts":    "SEGMENT ZERO",
+		testID + "1.ts":    "SEGMENT ONE",
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	// something outside the per-video folder that must never be served
+	if err := os.WriteFile(filepath.Join(base, "private.txt"), []byte("SECRET"), 0o644); err != nil {
+		t.Fatalf("write sentinel: %v", err)
+	}
+
+	return srv
+}
+
+// fetch returns status, body and any Location header. follow=false keeps redirects
+// visible instead of chasing them, which matters for the traversal cases.
+func fetch(t *testing.T, url string, follow bool) (int, string, string) {
+	t.Helper()
+	client := &http.Client{}
+	if !follow {
+		client.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	}
+	resp, err := client.Get(url)
+	if err != nil {
+		t.Fatalf("GET %s: %v", url, err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(body), resp.Header.Get("Location")
+}
+
+func get(t *testing.T, url string) (int, string) {
+	t.Helper()
+	code, body, _ := fetch(t, url, true)
+	return code, body
+}
+
+func TestGetVideoRoute_ServesTheAdvertisedResource(t *testing.T) {
+	srv := newTestServer(t)
+
+	code, body := get(t, srv.URL+handler.VideosRoute+"/"+testID)
+	if code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body %q)", code, body)
+	}
+	for _, want := range []string{testID, "delivery test", "describing it", string(domain.VideoReady)} {
+		if !strings.Contains(body, want) {
+			t.Errorf("body %q missing %q", body, want)
+		}
+	}
+}
+
+func TestGetVideoRoute_UnknownIDIs404NotAMissingRoute(t *testing.T) {
+	srv := newTestServer(t)
+
+	// A route that does not exist would also be a 404, but with the engine's default
+	// empty body. The rendered JSON is what proves GET /videos/:id is registered.
+	code, body := get(t, srv.URL+handler.VideosRoute+"/"+testID2)
+	if code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404 (body %q)", code, body)
+	}
+	if !strings.Contains(body, "Video not found") {
+		t.Errorf("body %q: want the rendered 404 from ErrorHandler, got a bare 404", body)
+	}
+}
+
+func TestGetVideoRoute_MalformedIDIs400(t *testing.T) {
+	srv := newTestServer(t)
+
+	if code, body := get(t, srv.URL+handler.VideosRoute+"/not-a-uuid"); code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 (body %q)", code, body)
+	}
+}
+
+// The point of the nested design: the representation hands the client every other
+// URL, so nothing outside the API has to be guessed.
+func TestGetVideoRoute_PointsAtItsOwnPlaylist(t *testing.T) {
+	srv := newTestServer(t)
+
+	code, body := get(t, srv.URL+handler.VideosRoute+"/"+testID)
+	if code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body %q)", code, body)
+	}
+	want := handler.VideosRoute + "/" + testID + "/files/" + testID + ".m3u8"
+	if !strings.Contains(body, want) {
+		t.Fatalf("body %q missing playlist URL %q", body, want)
+	}
+
+	// and the address we advertised must actually serve
+	if code, body := get(t, srv.URL+want); code != http.StatusOK || !strings.Contains(body, "#EXTM3U") {
+		t.Fatalf("advertised playlist: status %d body %q", code, body)
+	}
+}
+
+// A video that cannot play yet must not advertise an address that 404s.
+func TestGetVideoRoute_NoPlaylistBeforeReady(t *testing.T) {
+	srv := newTestServer(t)
+
+	code, body := get(t, srv.URL+handler.VideosRoute+"/"+testIDBusy)
+	if code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body %q)", code, body)
+	}
+	if strings.Contains(body, "playlist") {
+		t.Errorf("state %s must not carry a playlist: %q", domain.VideoTranscoding, body)
+	}
+}
+
+func TestMediaRoute_ServesPlaylistAndSegments(t *testing.T) {
+	srv := newTestServer(t)
+
+	cases := map[string]string{
+		testID + ".m3u8": "#EXTM3U",
+		testID + "0.ts":  "SEGMENT ZERO",
+		testID + "1.ts":  "SEGMENT ONE",
+	}
+	for name, want := range cases {
+		code, body := get(t, srv.URL+filesURL(testID, name))
+		if code != http.StatusOK {
+			t.Errorf("GET %s: status = %d, want 200", name, code)
+			continue
+		}
+		if !strings.Contains(body, want) {
+			t.Errorf("GET %s: body %q missing %q", name, body, want)
+		}
+	}
+}
+
+// HLS playlists reference segments by relative URI. This is the assertion that the
+// nested route shape is not merely pretty: resolving the served manifest the way a
+// player would must land on registered routes.
+func TestMediaRoute_PlaylistSegmentURIsResolve(t *testing.T) {
+	srv := newTestServer(t)
+
+	playlistURL := srv.URL + filesURL(testID, testID+".m3u8")
+	code, body := get(t, playlistURL)
+	if code != http.StatusOK {
+		t.Fatalf("playlist: status = %d, want 200", code)
+	}
+
+	base, err := url.Parse(playlistURL)
+	if err != nil {
+		t.Fatalf("parse playlist url: %v", err)
+	}
+
+	segments := 0
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		segments++
+		ref, err := url.Parse(line)
+		if err != nil {
+			t.Fatalf("parse segment uri %q: %v", line, err)
+		}
+		target := base.ResolveReference(ref)
+		code, body := get(t, target.String())
+		if code != http.StatusOK {
+			t.Errorf("segment %q resolved to %s: status %d, want 200", line, target, code)
+		}
+		if !strings.HasPrefix(body, "SEGMENT") {
+			t.Errorf("segment %q resolved to %s: body %q", line, target, body)
+		}
+	}
+	if segments != 2 {
+		t.Fatalf("resolved %d segments from the playlist, expected 2", segments)
+	}
+}
+
+// The upload handler writes the source file into the same folder as the HLS output,
+// so the playback route must not be a window onto it.
+func TestMediaRoute_DoesNotServeTheOriginalUpload(t *testing.T) {
+	srv := newTestServer(t)
+
+	code, body := get(t, srv.URL+filesURL(testID, testID+storedExt))
+	if code == http.StatusOK || strings.Contains(body, "ORIGINAL BYTES") {
+		t.Fatalf("original upload is reachable: status %d body %q", code, body)
+	}
+}
+
+func TestMediaRoute_RejectsNonArtifactsAndTraversal(t *testing.T) {
+	srv := newTestServer(t)
+
+	cases := map[string]string{
+		"parent traversal, encoded": srv.URL + filesURL(testID, "%2e%2e%2fprivate.txt"),
+		"two levels up, encoded":    srv.URL + filesURL(testID, "..%2f..%2fprivate.txt"),
+		"playlist of another video": srv.URL + filesURL(testID, testID2+".m3u8"),
+		"no extension":              srv.URL + filesURL(testID, "playlist"),
+		"trailing slash only":       srv.URL + filesURL(testID, ""),
+	}
+	for label, url := range cases {
+		// no redirect following: a 3xx that lands on the sentinel is still a leak
+		code, body, loc := fetch(t, url, false)
+		if code == http.StatusOK || strings.Contains(body, "SECRET") || strings.Contains(loc, "private.txt") {
+			t.Errorf("%s: leaked, status %d body %q location %q", label, code, body, loc)
+		}
+	}
+}
+
+func TestMediaRoute_UnknownVideoIs404(t *testing.T) {
+	srv := newTestServer(t)
+
+	if code, _ := get(t, srv.URL+filesURL(testID2, testID2+".m3u8")); code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", code)
+	}
+}
+
+// Caching policy is per kind of response, and it is a header we set, not something a
+// proxy or a browser can be trusted to infer.
+func TestCachePolicyPerResponseKind(t *testing.T) {
+	srv := newTestServer(t)
+
+	cases := []struct {
+		label    string
+		url      string
+		contains []string
+		absent   []string
+	}{
+		{"status json", srv.URL + handler.VideosRoute + "/" + testID,
+			[]string{"no-store"}, []string{"immutable", "max-age=31536000"}},
+		{"playlist", srv.URL + filesURL(testID, testID+".m3u8"),
+			[]string{"max-age=3600"}, []string{"immutable"}},
+		{"segment", srv.URL + filesURL(testID, testID+"0.ts"),
+			[]string{"max-age=31536000", "immutable"}, []string{"no-store"}},
+	}
+	for _, tc := range cases {
+		resp, err := http.Get(tc.url)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.label, err)
+		}
+		resp.Body.Close()
+		got := resp.Header.Get("Cache-Control")
+		for _, want := range tc.contains {
+			if !strings.Contains(got, want) {
+				t.Errorf("%s: Cache-Control %q missing %q", tc.label, got, want)
+			}
+		}
+		for _, no := range tc.absent {
+			if strings.Contains(got, no) {
+				t.Errorf("%s: Cache-Control %q must not contain %q", tc.label, got, no)
+			}
+		}
+	}
+}

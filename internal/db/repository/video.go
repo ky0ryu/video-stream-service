@@ -3,10 +3,12 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/ky0ryu/video-upload-service/internal/domain"
 	"github.com/ky0ryu/video-upload-service/internal/sqlc/model"
@@ -24,14 +26,14 @@ func (vr *VideoRepository) CreateVideo(ctx context.Context, v *domain.Video) err
 	fmt.Printf("Repo::CreateVideo() ID: %s, Title: %s, OriginalFilename: %s, StoredFilename: %s\n", v.ID, v.Title, v.OriginalFilename,
 		v.StoredFilename)
 
-	vid_id, err := uuid.Parse(v.ID)
+	vidID, err := uuid.Parse(v.ID)
 	if err != nil {
 		return fmt.Errorf("failed to parse UUID: %w", err)
 	}
 
-	time_now := time.Now()
+	timeNow := time.Now()
 	params := sqlc.CreateVideoParams{
-		ID:               vid_id,
+		ID:               vidID,
 		Title:            v.Title,
 		OriginalFilename: v.OriginalFilename,
 		StoredFilename:   v.StoredFilename,
@@ -40,11 +42,11 @@ func (vr *VideoRepository) CreateVideo(ctx context.Context, v *domain.Video) err
 		},
 		State: string(domain.VideoPending),
 		CreatedAt: pgtype.Timestamptz{
-			Time:  time_now,
+			Time:  timeNow,
 			Valid: true,
 		},
 		UpdatedAt: pgtype.Timestamptz{
-			Time:  time_now,
+			Time:  timeNow,
 			Valid: true,
 		},
 	}
@@ -63,12 +65,12 @@ func (vr *VideoRepository) CreateVideo(ctx context.Context, v *domain.Video) err
 func (vr *VideoRepository) UpdateVideoState(ctx context.Context, id string, state domain.VideoState) error {
 	fmt.Printf("Repo::UpdateVideoState() ID: %s, state: %s\n", id, state)
 
-	vid_id, err := uuid.Parse(id)
+	vidID, err := uuid.Parse(id)
 	if err != nil {
 		return fmt.Errorf("failed to parse UUID: %w", err)
 	}
 	params := sqlc.UpdateVideoStateParams{
-		ID:    vid_id,
+		ID:    vidID,
 		State: string(state),
 	}
 
@@ -80,4 +82,28 @@ func (vr *VideoRepository) UpdateVideoState(ctx context.Context, id string, stat
 
 	fmt.Printf("Repository: q.UpdateVideoState succeeded.\n")
 	return nil
+}
+
+func (vr *VideoRepository) GetVideo(ctx context.Context, id string) (*domain.Video, error) {
+	vidID, err := uuid.Parse(id)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse UUID: %w", err)
+	}
+
+	row, err := vr.queries.GetVideo(ctx, vidID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, domain.ErrVideoNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to get video: %w", err)
+	}
+
+	return &domain.Video{
+		ID:               row.ID.String(),
+		Title:            row.Title,
+		Description:      row.Description.String, // pgtype.Text: zero value when the column is NULL
+		State:            domain.VideoState(row.State),
+		OriginalFilename: row.OriginalFilename,
+		StoredFilename:   row.StoredFilename,
+	}, nil
 }

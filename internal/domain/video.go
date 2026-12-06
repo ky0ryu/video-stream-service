@@ -3,8 +3,12 @@ package domain
 
 import (
 	"context"
+	"errors"
 	"io"
 )
+
+// ErrVideoNotFound reports that no row exists for the requested ID
+var ErrVideoNotFound = errors.New("video not found")
 
 type VideoState string
 
@@ -35,7 +39,7 @@ type VideoFile struct {
 type VideoRepository interface {
 	CreateVideo(ctx context.Context, v *Video) error
 	UpdateVideoState(ctx context.Context, id string, state VideoState) error
-	// GetVideo(ctx context.Context, id string) (*Video, error)
+	GetVideo(ctx context.Context, id string) (*Video, error)
 }
 
 type VideoValidator interface {

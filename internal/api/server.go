@@ -12,6 +12,8 @@ import (
 
 type APIHandler interface {
 	Upload(c *gin.Context)
+	Get(c *gin.Context)
+	Media(c *gin.Context)
 }
 
 type Server struct {
@@ -43,7 +45,15 @@ func NewServer(hdlr APIHandler, port string, sizeLimitMB int64) *Server {
 	engine.Use(gin.Logger())
 	engine.Use(handler.ErrorHandler())
 
+	// upload route
 	engine.POST("/upload", hdlr.Upload)
+
+	// the video resource: state, plus the addresses needed to play it
+	engine.GET(handler.VideosRoute+"/:id", hdlr.Get)
+
+	// Playback files rest under their video: a playlist refers to its segments by relative URI, so they must share a path prefix.
+	// Not Static, because a video folder also holds the original upload; service.MediaPath decides what is readable.
+	engine.GET(handler.VideosRoute+"/:id/files/:name", hdlr.Media)
 
 	return &Server{
 		engine: engine,

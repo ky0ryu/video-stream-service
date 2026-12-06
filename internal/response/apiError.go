@@ -21,6 +21,14 @@ func BadRequest(err error) *APIError {
 	}
 }
 
+func NotFound(err error) *APIError {
+	return &APIError{
+		StatusCode: http.StatusNotFound,
+		Message:    "Video not found",
+		Err:        err,
+	}
+}
+
 func PayloadTooLarge(err error) *APIError {
 	return &APIError{
 		StatusCode: http.StatusRequestEntityTooLarge,

@@ -4,11 +4,13 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
 	"time"
 
+	"path"
 	"path/filepath"
 
 	"github.com/google/uuid"
@@ -91,6 +93,43 @@ func (svc *VideoService) UploadVideo(ctx context.Context, vf domain.VideoFile) (
 	}
 
 	return vf.ID, string(vf.State), nil
+}
+
+// GetVideo reads the resource that UploadVideo advertises in its Location header.
+func (svc *VideoService) GetVideo(ctx context.Context, id string) (*domain.Video, error) {
+	if _, err := uuid.Parse(id); err != nil {
+		return nil, apierror.BadRequest(fmt.Errorf("invalid video id %q: %w", id, err))
+	}
+
+	video, err := svc.repo.GetVideo(ctx, id)
+	if errors.Is(err, domain.ErrVideoNotFound) {
+		return nil, apierror.NotFound(err)
+	}
+	if err != nil {
+		return nil, apierror.InternalServerError(err)
+	}
+	return video, nil
+}
+
+// MediaPath resolves a requested playback file to a path on disk.
+// Only this video's own .m3u8 and .ts files may be served: GetFullFilePath does no containment.
+// The video folder also holds the original upload.
+func (svc *VideoService) MediaPath(id, name string) (string, error) {
+	vid, err := uuid.Parse(id)
+	if err != nil {
+		return "", fmt.Errorf("invalid video id %q: %w", id, err)
+	}
+
+	base := path.Base(name)
+	ext := path.Ext(base)
+	if ext != ".m3u8" && ext != ".ts" {
+		return "", fmt.Errorf("only .m3u8 playlists and .ts segments are served, got %q", ext)
+	}
+	if !strings.HasPrefix(base, vid.String()) {
+		return "", fmt.Errorf("file %q does not belong to video %s", base, vid)
+	}
+
+	return svc.store.GetFullFilePath(vid.String(), base), nil
 }
 
 func (svc *VideoService) createTranscodeTask(video domain.Video) error {
