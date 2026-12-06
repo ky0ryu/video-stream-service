@@ -1,3 +1,8 @@
+//go:build integration
+
+// Opt-in tests that drive a running service, kept out of the default suite so that
+// `go test ./...` passes with nothing listening. Run them with
+// `go test -tags=integration ./internal/api`.
 package api_test
 
 import (
@@ -6,11 +11,17 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"os"
 	"testing"
 )
 
 func TestVideoUpload_Integration(t *testing.T) {
-	apiURL := "http://localhost:8080/upload"
+	// API_URL points the test at another instance when 8080 is taken or the service
+	// runs elsewhere; the default is the port docker-compose publishes.
+	apiURL := os.Getenv("API_URL")
+	if apiURL == "" {
+		apiURL = "http://localhost:8080/upload"
+	}
 
 	// build multipart body
 	body := &bytes.Buffer{}
