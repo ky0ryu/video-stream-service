@@ -79,7 +79,7 @@ func (q *Queries) GetVideo(ctx context.Context, id uuid.UUID) (Video, error) {
 }
 
 const updateVideoState = `-- name: UpdateVideoState :one
-UPDATE videos SET state = $2 WHERE id = $1
+UPDATE videos SET state = $2, updated_at = now() WHERE id = $1
 RETURNING id, title, description, state, original_filename, stored_filename, created_at, updated_at
 `
 
