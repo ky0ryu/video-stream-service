@@ -13,6 +13,11 @@ x-app-env: &app-env
   REDIS_ADDR: redis:6379
   REDIS_PASSWORD: ${REDIS_PASSWORD:?set in .env}
   STORAGE_DIR: /data/videos
+  # `:?` on purpose: compose refuses to start with no ingest token rather than
+  # bringing up an API that would answer 503 to every upload.
+  INGEST_TOKEN: ${INGEST_TOKEN:?set in .env}
+  INGEST_RATE_RPS: ${INGEST_RATE_RPS:-1}
+  TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-}
 
 services:
   postgres:

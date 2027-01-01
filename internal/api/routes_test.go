@@ -1,8 +1,11 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -56,14 +59,48 @@ type passValidator struct{}
 func (passValidator) Validate(vf *domain.VideoFile) error { return nil }
 func (passValidator) CheckFileSize(size int64) error      { return nil }
 
+// rejectValidator refuses every file with its own status, so a request that cleared
+// the handler's field caps is recognisable as 415 without needing Redis downstream.
+type rejectValidator struct{}
+
+func (rejectValidator) Validate(vf *domain.VideoFile) error { return errors.New("no file passes here") }
+func (rejectValidator) CheckFileSize(size int64) error      { return nil }
+
 func filesURL(id, name string) string {
 	return handler.VideosRoute + "/" + id + "/files/" + name
+}
+
+const testToken = "test-ingest-token"
+
+func testConfig() Config {
+	return Config{Port: "0", SizeLimitMB: 10, IngestToken: testToken}
+}
+
+// testEnv is the running server plus the fixtures the assertions reach into.
+type testEnv struct {
+	*httptest.Server
+	repo *inMemoryRepo
 }
 
 // newTestServer boots the real router over a real LocalStorage rooted in a temp dir.
 // NewServer is where an incompatible route registration would panic, so simply
 // building it is part of every assertion here.
 func newTestServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	return newTestEnvWith(t, testConfig()).Server
+}
+
+func newTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+	return newTestEnvWith(t, testConfig())
+}
+
+func newTestEnvWith(t *testing.T, cfg Config) *testEnv {
+	t.Helper()
+	return newTestEnvWithValidator(t, cfg, passValidator{})
+}
+
+func newTestEnvWithValidator(t *testing.T, cfg Config, validator domain.VideoValidator) *testEnv {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 
@@ -87,10 +124,10 @@ func newTestServer(t *testing.T) *httptest.Server {
 	}}
 
 	hdlr := handler.NewVideoHandler(
-		service.NewVideoService(storage.NewLocalStorage(base), repo, passValidator{}, nil, 10),
+		service.NewVideoService(storage.NewLocalStorage(base), repo, validator, nil, 10),
 	)
 
-	srv := httptest.NewServer(NewServer(hdlr, "0", 10).engine)
+	srv := httptest.NewServer(NewServer(hdlr, cfg).engine)
 	t.Cleanup(srv.Close)
 
 	// transcode output plus the original upload, in the same folder, exactly as the
@@ -115,7 +152,52 @@ func newTestServer(t *testing.T) *httptest.Server {
 		t.Fatalf("write sentinel: %v", err)
 	}
 
-	return srv
+	return &testEnv{Server: srv, repo: repo}
+}
+
+// postUpload posts a multipart upload with the given fields and bearer token. With
+// withFile false only the text fields are sent, which is the cheapest way to tell
+// "the guard stopped me" (401) from "the handler stopped me" (400). The body stays
+// tiny: the point is which layer says no, not the payload.
+func postUpload(t *testing.T, url, token string, fields map[string]string, withFile bool) (int, string) {
+	t.Helper()
+
+	body := &bytes.Buffer{}
+	writer := multipart.NewWriter(body)
+	for name, value := range fields {
+		if err := writer.WriteField(name, value); err != nil {
+			t.Fatalf("write field %s: %v", name, err)
+		}
+	}
+	if withFile {
+		part, err := writer.CreateFormFile("file", "clip.mp4")
+		if err != nil {
+			t.Fatalf("create form file: %v", err)
+		}
+		if _, err := part.Write([]byte("BYTES")); err != nil {
+			t.Fatalf("write part: %v", err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close writer: %v", err)
+	}
+
+	req, err := http.NewRequest(http.MethodPost, url, body)
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST %s: %v", url, err)
+	}
+	defer resp.Body.Close()
+	got, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(got)
 }
 
 // fetch returns status, body and any Location header. follow=false keeps redirects

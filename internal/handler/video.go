@@ -2,13 +2,22 @@
 package handler
 
 import (
+	"fmt"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/ky0ryu/video-upload-service/internal/domain"
 	apiResponse "github.com/ky0ryu/video-upload-service/internal/response"
 	"github.com/ky0ryu/video-upload-service/internal/service"
+)
+
+// The columns are TEXT, so these caps are the only thing between one request and an
+// arbitrarily large row. Counted in runes: a limit in bytes would tax non-Latin titles.
+const (
+	maxTitleChars = 200
+	maxDescChars  = 2000
 )
 
 // VideosRoute prefixes every video URL. Routes are registered from it and response bodies are built from it, so the two cannot drift.
@@ -36,6 +45,16 @@ func NewVideoHandler(s *service.VideoService) *VideoHandler {
 }
 
 func (v *VideoHandler) Upload(ctx *gin.Context) {
+	title := ctx.PostForm("title")
+	desc := ctx.PostForm("description")
+	if n := utf8.RuneCountInString(title); n > maxTitleChars {
+		ctx.Error(apiResponse.BadRequest(fmt.Errorf("title is %d characters, the limit is %d", n, maxTitleChars)))
+		return
+	}
+	if n := utf8.RuneCountInString(desc); n > maxDescChars {
+		ctx.Error(apiResponse.BadRequest(fmt.Errorf("description is %d characters, the limit is %d", n, maxDescChars)))
+		return
+	}
 
 	// multipart file parse
 	fileHeader, err := ctx.FormFile("file")
@@ -53,8 +72,6 @@ func (v *VideoHandler) Upload(ctx *gin.Context) {
 	defer file.Close()
 
 	// save
-	title := ctx.PostForm("title")
-	desc := ctx.PostForm("description")
 	size := fileHeader.Size
 	filename := fileHeader.Filename
 

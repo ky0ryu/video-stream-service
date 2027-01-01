@@ -83,7 +83,13 @@ func run() int {
 	vtr := validator.NewVideoValidator(cfg.SizeLimitMB)
 	service := service.NewVideoService(store, repo, vtr, asynqClient, cfg.SizeLimitMB)
 	handler := handler.NewVideoHandler(service)
-	srvr := api.NewServer(handler, cfg.Port, cfg.SizeLimitMB)
+	srvr := api.NewServer(handler, api.Config{
+		Port:           cfg.Port,
+		SizeLimitMB:    cfg.SizeLimitMB,
+		IngestToken:    cfg.IngestToken,
+		IngestRateRPS:  cfg.IngestRateRPS,
+		TrustedProxies: cfg.TrustedProxies,
+	})
 
 	runErr := make(chan error, 1)
 	go func() {

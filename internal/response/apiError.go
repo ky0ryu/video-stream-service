@@ -53,10 +53,27 @@ func CannotProcessFile(err error) *APIError {
 	}
 }
 
+func Unauthorized(err error) *APIError {
+	return &APIError{
+		StatusCode: http.StatusUnauthorized,
+		Message:    "Unauthorized",
+		Err:        err,
+	}
+}
+
 func TooManyRequests(err error) *APIError {
 	return &APIError{
 		StatusCode: http.StatusTooManyRequests,
 		Message:    "Too many requests",
+		Err:        err,
+	}
+}
+
+func ServiceUnavailable(err error) *APIError {
+	return &APIError{
+		StatusCode: http.StatusServiceUnavailable,
+		Message:    "Ingest is not configured",
+		Err:        err,
 	}
 }
 

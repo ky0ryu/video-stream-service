@@ -3,6 +3,7 @@ package api
 
 import (
 	"context"
+	"log"
 	"net/http"
 	"time"
 
@@ -14,6 +15,16 @@ type APIHandler interface {
 	Upload(c *gin.Context)
 	Get(c *gin.Context)
 	Media(c *gin.Context)
+}
+
+// Config carries everything the router needs that is not a handler. IngestToken,
+// IngestRateRPS and TrustedProxies come from config.Load; see .env.example.
+type Config struct {
+	Port           string
+	SizeLimitMB    int64
+	IngestToken    string
+	IngestRateRPS  float64
+	TrustedProxies []string
 }
 
 type Server struct {
@@ -34,19 +45,33 @@ func sizeLimit(maxBody int64) gin.HandlerFunc {
 	}
 }
 
-func NewServer(hdlr APIHandler, port string, sizeLimitMB int64) *Server {
+func NewServer(hdlr APIHandler, cfg Config) *Server {
 	// estimated file boundary, headers, text fields, etc.
 	const multipartSizeOverhead = 1 << 20
 
 	engine := gin.New()
 	engine.MaxMultipartMemory = 8 << 20 // limit memory size to 8MB
-	engine.Use(sizeLimit(sizeLimitMB<<20 + multipartSizeOverhead))
+
+	// With no trusted proxies ClientIP is the real peer address, so the throttle
+	// cannot be dodged by forging X-Forwarded-For. List the proxy's CIDR when
+	// something really does sit in front.
+	if err := engine.SetTrustedProxies(cfg.TrustedProxies); err != nil {
+		log.Printf("trusted proxy list rejected: %v", err)
+	}
+
+	engine.Use(sizeLimit(cfg.SizeLimitMB<<20 + multipartSizeOverhead))
 	engine.Use(gin.Recovery())
 	engine.Use(gin.Logger())
 	engine.Use(handler.ErrorHandler())
 
-	// upload route
-	engine.POST("/upload", hdlr.Upload)
+	// upload route: throttled before it is authenticated, so the token itself
+	// cannot be brute forced, and both run before the body is read.
+	var ingest []gin.HandlerFunc
+	if cfg.IngestRateRPS > 0 {
+		ingest = append(ingest, rateLimit(cfg.IngestRateRPS))
+	}
+	ingest = append(ingest, requireToken(cfg.IngestToken))
+	engine.POST("/upload", append(ingest, hdlr.Upload)...)
 
 	// the video resource: state, plus the addresses needed to play it
 	engine.GET(handler.VideosRoute+"/:id", hdlr.Get)
@@ -57,9 +82,9 @@ func NewServer(hdlr APIHandler, port string, sizeLimitMB int64) *Server {
 
 	return &Server{
 		engine: engine,
-		port:   port,
+		port:   cfg.Port,
 		httpSrvr: &http.Server{
-			Addr:         ":" + port,
+			Addr:         ":" + cfg.Port,
 			Handler:      engine,
 			ReadTimeout:  10 * time.Minute,
 			WriteTimeout: 10 * time.Minute,

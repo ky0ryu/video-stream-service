@@ -31,6 +31,9 @@ var contract = []struct {
 	{"REDIS_ADDR", "redis.example.test:6380", func(c *Config) string { return c.RedisAddr }},
 	{"REDIS_PASSWORD", "r3d#is p@ss/w?rd", func(c *Config) string { return c.RedisPassword }},
 	{"REDIS_DB", "3", func(c *Config) string { return strconv.Itoa(c.RedisDB) }},
+	{"INGEST_TOKEN", "tok with spaces /and?punct", func(c *Config) string { return c.IngestToken }},
+	{"INGEST_RATE_RPS", "2.5", func(c *Config) string { return strconv.FormatFloat(c.IngestRateRPS, 'g', -1, 64) }},
+	{"TRUSTED_PROXY_CIDRS", "10.0.0.0/8,192.168.1.1", func(c *Config) string { return strings.Join(c.TrustedProxies, ",") }},
 }
 
 var retiredVars = []string{
@@ -171,6 +174,15 @@ func TestLoad_Defaults(t *testing.T) {
 	if cfg.RedisDB != 0 {
 		t.Errorf("RedisDB = %d, want the default 0", cfg.RedisDB)
 	}
+	if cfg.IngestToken != "" {
+		t.Errorf("IngestToken = %q, want the empty default that makes ingest answer 503", cfg.IngestToken)
+	}
+	if cfg.IngestRateRPS != 1 {
+		t.Errorf("IngestRateRPS = %v, want the default 1", cfg.IngestRateRPS)
+	}
+	if len(cfg.TrustedProxies) != 0 {
+		t.Errorf("TrustedProxies = %v, want none: X-Forwarded-For must be disbelieved until a proxy is listed", cfg.TrustedProxies)
+	}
 	if cfg.DBSSLMode != "set-for-this-test" {
 		t.Errorf("DBSSLMode = %q, want the provided value passed through", cfg.DBSSLMode)
 	}
@@ -224,6 +236,59 @@ func TestLoad_NoFallbackToRetiredNames(t *testing.T) {
 	for _, name := range requiredVars {
 		if !strings.Contains(err.Error(), name) {
 			t.Errorf("error omits the live variable %s: %q", name, err)
+		}
+	}
+}
+
+func TestLoad_InvalidProxyListIsFatal(t *testing.T) {
+	setContract(t, map[string]string{"TRUSTED_PROXY_CIDRS": "10.0.0.0/8, not-a-network"})
+
+	_, err := Load()
+	if err == nil {
+		t.Fatal("Load() accepted a malformed proxy entry")
+	}
+	for _, want := range []string{"TRUSTED_PROXY_CIDRS", "not-a-network"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error does not name %s: %q", want, err)
+		}
+	}
+}
+
+// A rate that cannot be parsed must not quietly turn the throttle off.
+func TestLoad_RateFallbackAndDisable(t *testing.T) {
+	setContract(t, map[string]string{"INGEST_RATE_RPS": "often"})
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() returned an error: %v", err)
+	}
+	if cfg.IngestRateRPS != 1 {
+		t.Errorf("IngestRateRPS = %v, want the fallback 1", cfg.IngestRateRPS)
+	}
+
+	for _, value := range []string{"0", "-5"} {
+		setContract(t, map[string]string{"INGEST_RATE_RPS": value})
+
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load() returned an error for %s: %v", value, err)
+		}
+		if cfg.IngestRateRPS != 0 {
+			t.Errorf("IngestRateRPS = %v for %q, want 0 (disabled)", cfg.IngestRateRPS, value)
+		}
+	}
+}
+
+func TestParseProxyList(t *testing.T) {
+	cases := map[string]int{"": 0, " 10.0.0.0/8 , 192.168.0.1 , ": 2, "2001:db8::/32": 1}
+	for value, want := range cases {
+		got, err := parseProxyList(value)
+		if err != nil {
+			t.Errorf("parseProxyList(%q): %v", value, err)
+			continue
+		}
+		if len(got) != want {
+			t.Errorf("parseProxyList(%q) = %v, want %d entries", value, got, want)
 		}
 	}
 }

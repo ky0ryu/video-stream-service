@@ -4,6 +4,7 @@ package config
 import (
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -18,6 +19,12 @@ type Config struct {
 	Port             string
 	SizeLimitMB      int64
 	AsynqConcurrency int
+
+	// Ingest guards POST /upload: a shared bearer token, and a per-client request
+	// rate. TrustedProxies decides which X-Forwarded-For headers may be believed.
+	IngestToken    string
+	IngestRateRPS  float64
+	TrustedProxies []string
 
 	// Postgres settings
 	DBHost     string
@@ -82,6 +89,21 @@ func Load() (*Config, error) {
 		asynqConcurrency = 2
 	}
 
+	// A rate of 0 or less turns the throttle off, which is what load testing wants.
+	ingestRateRPS, err := strconv.ParseFloat(getEnv("INGEST_RATE_RPS", "1"), 64)
+	if err != nil {
+		log.Print("Failed to convert INGEST_RATE_RPS, setting the value to default")
+		ingestRateRPS = 1
+	}
+	if ingestRateRPS < 0 {
+		ingestRateRPS = 0
+	}
+
+	proxies, err := parseProxyList(getEnv("TRUSTED_PROXY_CIDRS", ""))
+	if err != nil {
+		return nil, fmt.Errorf("invalid TRUSTED_PROXY_CIDRS: %w", err)
+	}
+
 	redisDB := 0
 	if v := os.Getenv("REDIS_DB"); v != "" {
 		redisDB, err = strconv.Atoi(v)
@@ -96,6 +118,9 @@ func Load() (*Config, error) {
 		Port:             getEnv("PORT", "3000"),
 		SizeLimitMB:      sizeLimitMB,
 		AsynqConcurrency: asynqConcurrency,
+		IngestToken:      os.Getenv("INGEST_TOKEN"),
+		IngestRateRPS:    ingestRateRPS,
+		TrustedProxies:   proxies,
 		DBHost:           os.Getenv("DB_HOST"),
 		DBPort:           getEnv("DB_PORT", "5432"),
 		DBUser:           os.Getenv("DB_USER"),
@@ -113,4 +138,21 @@ func getEnv(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// parseProxyList splits a comma separated IP/CIDR list, checking every entry so a
+// typo fails at boot instead of quietly trusting nothing (or something).
+func parseProxyList(value string) ([]string, error) {
+	var proxies []string
+	for _, item := range strings.Split(value, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		if _, _, err := net.ParseCIDR(item); err != nil && net.ParseIP(item) == nil {
+			return nil, fmt.Errorf("%q is neither an IP address nor a CIDR block", item)
+		}
+		proxies = append(proxies, item)
+	}
+	return proxies, nil
 }
