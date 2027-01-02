@@ -1,0 +1,24 @@
+# One-shot schema migration for the compose deploy.
+#
+# goose is a tool, not a dependency of the service, so it is installed here at a
+# pinned version instead of being added to go.mod: the app's module graph stays
+# free of the whole goose tree, and the migration artifact is versioned like any
+# other release image. Pin the same major.minor you run locally (`goose --version`).
+#
+# Build needs network access to fetch the goose module. If your deploy box is
+# offline, build this image once on a machine that has it and push it to your registry.
+FROM golang:1.26.3-alpine AS builder
+ENV GOBIN=/out
+RUN CGO_ENABLED=0 go install github.com/pressly/goose/v3/cmd/goose@v3.29.0
+
+FROM alpine:3.20
+RUN apk --no-cache add ca-certificates
+COPY --from=builder /out/goose /usr/local/bin/goose
+COPY dbMigration /migrations
+
+# goose reads these three from the environment, so the connection string never
+# has to be a command-line argument (where `ps` and `docker inspect` of the
+# process args would show it). Set GOOSE_DBSTRING + PGPASSWORD in the compose file.
+ENV GOOSE_MIGRATION_DIR=/migrations
+ENTRYPOINT ["goose"]
+CMD ["up"]

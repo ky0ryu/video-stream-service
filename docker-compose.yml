@@ -58,6 +58,25 @@ services:
       timeout: 3s
       retries: 5
 
+  # Schema is part of the release, not a step somebody remembers. Before this, a
+  # fresh postgres-data volume let pool.Ping succeed and then every query failed
+  # with `relation "videos" does not exist`, on a container that looked healthy.
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile.migrate
+    environment:
+      GOOSE_DRIVER: postgres
+      # Keyword/value DSN with no password: goose's postgres driver is
+      # pgx/v5/stdlib, which reads the libpq-standard PGPASSWORD, so the secret
+      # stays in the environment instead of the connection string.
+      GOOSE_DBSTRING: host=postgres port=5432 user=${DB_USER:?set in .env} dbname=${DB_NAME:?set in .env} sslmode=disable
+      PGPASSWORD: ${DB_PASSWORD:?set in .env}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
   api:
     build:
       context: .
@@ -70,6 +89,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     environment:
       <<: *app-env
       PORT: "8080"
@@ -87,6 +108,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     environment:
       <<: *app-env
       ASYNQ_CONCURRENCY: "2"
