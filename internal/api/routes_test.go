@@ -431,3 +431,78 @@ func TestCachePolicyPerResponseKind(t *testing.T) {
 		}
 	}
 }
+
+// A player believes Content-Type: a playlist that arrives as text/plain is a document,
+// not a stream, and Safari simply declines to play it. The type is therefore declared
+// rather than inferred (see the note in Media), and the exact strings the HLS spec
+// registers are asserted here -- a plausible-but-wrong type fails on a phone in Safari
+// and nowhere else.
+func TestServedPlaybackFileContentType(t *testing.T) {
+	srv := newTestServer(t)
+
+	cases := []struct {
+		label string
+		url   string
+		want  string
+	}{
+		{"playlist", srv.URL + filesURL(testID, testID+".m3u8"), "application/vnd.apple.mpegurl"},
+		{"segment", srv.URL + filesURL(testID, testID+"0.ts"), "video/mp2t"},
+	}
+	for _, tc := range cases {
+		resp, err := http.Get(tc.url)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.label, err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("%s: read body: %v", tc.label, err)
+		}
+		// A 404 would make the header assertion vacuous.
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status = %d, want 200", tc.label, resp.StatusCode)
+		}
+		got := resp.Header.Get("Content-Type")
+		if got != tc.want {
+			t.Errorf("%s: Content-Type = %q, want %q", tc.label, got, tc.want)
+		}
+		if sniffed := http.DetectContentType(body); sniffed == got {
+			t.Errorf("%s: Content-Type %q matches what sniffing the body produces, so it is not evidence the handler declared it", tc.label, got)
+		}
+	}
+}
+
+// Declaring a type by hand must not cost the byte ranges hls.js and Safari use to seek,
+// which is the other thing ServeFile was doing right and could stop doing.
+func TestServedPlaybackFileStillServesRanges(t *testing.T) {
+	srv := newTestServer(t)
+
+	req, err := http.NewRequest(http.MethodGet, srv.URL+filesURL(testID, testID+"0.ts"), nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Range", "bytes=0-3")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("range request: %v", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if resp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("status = %d, want 206", resp.StatusCode)
+	}
+	if len(body) != 4 {
+		t.Errorf("body = %d bytes, want the 4 requested", len(body))
+	}
+	if got := resp.Header.Get("Content-Range"); !strings.HasPrefix(got, "bytes 0-3/") {
+		t.Errorf("Content-Range = %q, want it to begin %q", got, "bytes 0-3/")
+	}
+	if got := resp.Header.Get("Content-Type"); got != "video/mp2t" {
+		t.Errorf("Content-Type = %q on the partial response, want %q", got, "video/mp2t")
+	}
+}

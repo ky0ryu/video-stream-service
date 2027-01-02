@@ -132,9 +132,22 @@ func (v *VideoHandler) Media(ctx *gin.Context) {
 
 	// Segments never change once written; the playlist is rewritten by a re-transcode.
 	// public is correct only while playback stays unauthenticated.
+	//
+	// The media type is declared, not looked up. Go's builtin table knows neither
+	// extension, so without this ServeFile sniffs the bytes: a container built on
+	// alpine (no system MIME database) announces playlists as text/plain and segments
+	// as application/octet-stream, and Safari refuses a playlist it is not told is a
+	// playlist. Consulting the system database is no better where one exists: Go reads
+	// /usr/share/mime/globs2 and /etc/mime.types, and shared-mime-info lists *.ts three
+	// times at equal weight (text/vnd.trolltech.linguist, video/mp2t,
+	// application/typescript) and *.m3u8 twice (audio/x-mpegurl,
+	// application/vnd.apple.mpegurl), so the answer depends on line order in a file no
+	// one owns. MediaPath already narrows the extension to exactly these two.
 	if strings.HasSuffix(path, ".ts") {
+		ctx.Header("Content-Type", "video/mp2t")
 		ctx.Header("Cache-Control", "public, max-age=31536000, immutable")
 	} else {
+		ctx.Header("Content-Type", "application/vnd.apple.mpegurl")
 		ctx.Header("Cache-Control", "public, max-age=3600")
 	}
 
