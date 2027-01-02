@@ -84,11 +84,19 @@ func NewServer(hdlr APIHandler, cfg Config) *Server {
 		engine: engine,
 		port:   cfg.Port,
 		httpSrvr: &http.Server{
-			Addr:         ":" + cfg.Port,
-			Handler:      engine,
-			ReadTimeout:  10 * time.Minute,
-			WriteTimeout: 10 * time.Minute,
-			IdleTimeout:  120 * time.Second,
+			Addr:    ":" + cfg.Port,
+			Handler: engine,
+			// The header phase gets its own, much tighter, deadline. Left at zero Go
+			// reuses ReadTimeout for reading request headers (Server.readHeaderTimeout),
+			// so a client that sends "POST /upload HTTP/1.1" and then trickles one
+			// header byte a minute would hold a connection, a goroutine and a read
+			// buffer for ten minutes each. Neither the throttle nor the token check can
+			// help: both run after the headers are complete. Go re-arms ReadTimeout for
+			// the body, so a legitimately slow 1 GB upload keeps its ten minutes.
+			ReadHeaderTimeout: 20 * time.Second,
+			ReadTimeout:       10 * time.Minute,
+			WriteTimeout:      10 * time.Minute,
+			IdleTimeout:       120 * time.Second,
 		},
 	}
 }
